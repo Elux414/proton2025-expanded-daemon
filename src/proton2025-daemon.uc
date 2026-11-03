@@ -48,6 +48,13 @@ let state = {
     services: {},         // name -> { points, prevPid, prevL1, prevL7 }
     userActions: {},
     events: [],
+    telegram: {
+    enabled: false,
+    token: '',
+    chat_id: '',
+    events: [],
+    services: []
+    },
     l7: {
         global: { enabled: false, interval: 60, timeout: 5, failures_threshold: 2, log_to_syslog: true },
         services: {},
@@ -149,6 +156,29 @@ function readUserActionsFromDisk() {
     }
     _userActionsMtime = mtime;
     _userActionsDirty = false;
+}
+
+// --- Telegram_notifications -------------------------------------------------
+
+function reloadTelegramConfig() {
+    let uci = cursor();
+    uci.load('proton2025');
+    let tg = {
+        enabled: (uci.get('proton2025', 'settings', 'telegram_enabled') ?? '0') == '1',
+        token: uci.get('proton2025', 'settings', 'telegram_bot_token') ?? '',
+        chat_id: uci.get('proton2025', 'settings', 'telegram_chat_id') ?? '',
+        events: [],
+        services: []
+    };
+    try {
+        let ev = json(uci.get('proton2025', 'settings', 'telegram_events') ?? '[]');
+        if (type(ev) == 'array') tg.events = ev;
+    } catch(e) {}
+    try {
+        let sv = json(uci.get('proton2025', 'settings', 'telegram_services') ?? '[]');
+        if (type(sv) == 'array') tg.services = sv;
+    } catch(e) {}
+    state.telegram = tg;
 }
 
 // --- L7 config --------------------------------------------------------------
@@ -439,10 +469,54 @@ function filterEventsByAge(events, maxAgeHours) {
     return out;
 }
 
+function sendTelegramNotification(service, evType, hint, details) {
+    if (!state.telegram.enabled || !state.telegram.token || !state.telegram.chat_id) return;
+    let tg = state.telegram;
+    let evEnabled = false;
+    if (length(tg.events) == 0) evEnabled = true;
+    else { for (let i = 0; i < length(tg.events); i++) { if (tg.events[i] == evType) { evEnabled = true; break; } } }
+    if (!evEnabled) return;
+    let svcEnabled = false;
+    if (length(tg.services) == 0) svcEnabled = true;
+    else { for (let i = 0; i < length(tg.services); i++) { if (tg.services[i] == service) { svcEnabled = true; break; } } }
+    if (!svcEnabled) return;
+
+    let icon = "🔔";
+    if (evType == "crash") icon = "🔴";
+    else if (evType == "health-fail") icon = "🟠";
+    else if (evType == "health-recovery") icon = "🟢";
+    else if (evType == "restart") icon = "🔄";
+    else if (evType == "user-stop") icon = "⏸";
+    else if (evType == "silent-death") icon = "⚠️";
+
+    let t = localtime();
+    let timeStr = sprintf("%04d-%02d-%02d %02d:%02d:%02d", t.year, t.mon, t.mday, t.hour, t.min, t.sec);
+    let msg = icon + " <b>" + service + "</b>\nEvent: " + evType + "\nTime: " + timeStr;
+    if (details) msg += "\nDetails: " + details;
+
+    let url = "https://api.telegram.org/bot" + tg.token + "/sendMessage";
+    let safeText = replace(msg, /\\/g, '\\\\');
+    safeText = replace(safeText, /"/g, '\\"');
+    safeText = replace(safeText, /\n/g, '\\n');
+
+    // Экранируем одинарные кавычки для shell!
+    safeText = replace(safeText, /'/g, "'\\''");
+
+    let payload = '{"chat_id":"' + tg.chat_id + '","text":"' + safeText + '","parse_mode":"HTML"}';
+
+    // Аналогично для payload, так как он передается в -d '...'
+    let safePayload = replace(payload, /'/g, "'\\''");
+
+    let cmd = "curl -s -m 10 -X POST " + url + " -H 'Content-Type: application/json' -d '" + safePayload + "'";
+    system(cmd + " >/dev/null 2>&1 &");
+}
+
 function appendEvent(service, evType, hint, details) {
     if (!validServiceName(service)) return false;
     let validType = false;
-    for (let t in VALID_EVENT_TYPES) if (t == evType) { validType = true; break; }
+    for (let i = 0; i < length(VALID_EVENT_TYPES); i++) {
+        if (VALID_EVENT_TYPES[i] == evType) { validType = true; break; }
+    }
     if (!validType) return false;
     let now = time();
     let cleanDetails = sanitizeDetails(details);
@@ -464,6 +538,9 @@ function appendEvent(service, evType, hint, details) {
     events = filterEventsByAge(events, HISTORY_MAX_AGE_HOURS);
     if (length(events) > MAX_EVENTS) events = slice(events, length(events) - MAX_EVENTS);
     state.events = events;
+
+    // Вот здесь и был баг: вызов отправки теперь отдельный
+    sendTelegramNotification(service, evType, hint, cleanDetails);
     return true;
 }
 
@@ -619,6 +696,7 @@ function loadState() {
 
     readUserActionsFromDisk();
     reloadL7ConfigIfChanged();
+    reloadTelegramConfig();
 
     let eventsData = readJsonFile(EVENTS_PATH);
     if (eventsData && eventsData.events && type(eventsData.events) == 'array') {
@@ -818,6 +896,7 @@ function poll_one(name, now) {
 function poll() {
     readUserActionsFromDisk();
     reloadL7ConfigIfChanged();
+    reloadTelegramConfig();
 
     let selected = getSelectedServices();
     let now = time();
