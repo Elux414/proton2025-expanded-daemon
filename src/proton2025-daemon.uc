@@ -49,14 +49,15 @@ let state = {
     userActions: {},
     events: [],
     telegram: {
-    enabled: false,
-    token: '',
-    chat_id: '',
-    events: [],
-    services: []
+        enabled: false,
+        token: '',
+        chat_id: '',
+        events: [],
+        services: []
     },
     l7: {
-        global: { enabled: false, interval: 60, timeout: 5, failures_threshold: 2, log_to_syslog: true },
+        // per-service настройки: name -> { enabled, method, interval, timeout,
+        //   failures_threshold, log_to_syslog, fields }
         services: {},
         status: {},
         failures: {},
@@ -182,6 +183,9 @@ function reloadTelegramConfig() {
 }
 
 // --- L7 config --------------------------------------------------------------
+//
+// Per-service настройки. Глобальных L7-настроек больше нет.
+// Каждый сервис хранит собственные interval/timeout/failures_threshold/log_to_syslog.
 
 function reloadL7ConfigIfChanged() {
     let s = stat(UCI_CONFIG_PATH);
@@ -192,18 +196,6 @@ function reloadL7ConfigIfChanged() {
     let uci = cursor();
     uci.load('proton2025');
 
-    let g = {
-        enabled: (uci.get('proton2025', 'settings', 'health_check_enabled') ?? '0') == '1',
-        interval: +(uci.get('proton2025', 'settings', 'health_check_interval') ?? '60'),
-        timeout: +(uci.get('proton2025', 'settings', 'health_check_timeout') ?? '5'),
-        failures_threshold: +(uci.get('proton2025', 'settings', 'health_check_failures_threshold') ?? '2'),
-        log_to_syslog: (uci.get('proton2025', 'settings', 'health_check_log_to_syslog') ?? '1') == '1'
-    };
-    if (g.interval != g.interval || g.interval < 30) g.interval = 60;
-    if (g.timeout != g.timeout || g.timeout < 2) g.timeout = 5;
-    if (g.failures_threshold != g.failures_threshold || g.failures_threshold < 1) g.failures_threshold = 2;
-
-    state.l7.global = g;
     state.l7.services = {};
 
     uci.foreach('proton2025', 'health_check', function(s) {
@@ -211,16 +203,43 @@ function reloadL7ConfigIfChanged() {
         if (!validServiceName(name)) return;
         let method = s.method ?? '';
         if (!method) return;
+
+        let interval = +(s.interval ?? '60');
+        if (interval != interval || interval < 10) interval = 60;
+        if (interval > 3600) interval = 3600;
+
+        let timeout = +(s.timeout ?? '5');
+        if (timeout != timeout || timeout < 1) timeout = 5;
+        if (timeout > 60) timeout = 60;
+        if (timeout > interval) timeout = interval;
+
+        let threshold = +(s.failures_threshold ?? '2');
+        if (threshold != threshold || threshold < 1) threshold = 2;
+        if (threshold > 10) threshold = 10;
+
+        let logSyslog = (s.log_to_syslog != null)
+            ? ('' + s.log_to_syslog) == '1'
+            : true;
+
         let fields = {};
         for (let k in s) {
-            if (k == '.name' || k == '.type' || k == 'enabled' || k == 'method') continue;
+            if (k == '.name' || k == '.type') continue;
             fields[k] = '' + s[k];
         }
-        state.l7.services[name] = { enabled: (s.enabled ?? '0') == '1', method: method, fields: fields };
+
+        state.l7.services[name] = {
+            enabled: (s.enabled ?? '0') == '1',
+            method: method,
+            interval: interval,
+            timeout: timeout,
+            failures_threshold: threshold,
+            log_to_syslog: logSyslog,
+            fields: fields
+        };
     });
 
     let svcCount = length(keys(state.l7.services));
-    log_info('L7 config loaded: global=' + (g.enabled ? 'on' : 'off') + ', interval=' + g.interval + ', services=' + svcCount);
+    log_info('L7 config loaded: services=' + svcCount + ' (per-service)');
 }
 
 // --- L1 ---------------------------------------------------------------------
@@ -251,11 +270,11 @@ function getPidForService(name) {
 
 function checkServiceL1(name) {
     if (!validServiceName(name)) return { status: 2, pid: 0 };
-	
+
     if (name == "wireguard") {
         let l7cfg = state.l7.services["wireguard"];
         let iface = l7cfg && l7cfg.fields && l7cfg.fields.iface;
-        if (!iface) return { status: 2, pid: 0 }; // unknown — нет конфига
+        if (!iface) return { status: 2, pid: 0 };
         let h = popen('/usr/bin/wg show ' + iface + ' 2>/dev/null', 'r');
         if (h) {
             h.read('all');
@@ -265,7 +284,7 @@ function checkServiceL1(name) {
         }
         return { status: 2, pid: 0 };
     }
-	
+
     let path = '/etc/init.d/' + name;
     let preferred = _initActionCache[name];
     if (preferred == 'running' || preferred == 'status') {
@@ -499,12 +518,10 @@ function sendTelegramNotification(service, evType, hint, details) {
     safeText = replace(safeText, /"/g, '\\"');
     safeText = replace(safeText, /\n/g, '\\n');
 
-    // Экранируем одинарные кавычки для shell!
     safeText = replace(safeText, /'/g, "'\\''");
 
     let payload = '{"chat_id":"' + tg.chat_id + '","text":"' + safeText + '","parse_mode":"HTML"}';
 
-    // Аналогично для payload, так как он передается в -d '...'
     let safePayload = replace(payload, /'/g, "'\\''");
 
     let cmd = "curl -s -m 10 -X POST " + url + " -H 'Content-Type: application/json' -d '" + safePayload + "'";
@@ -539,7 +556,6 @@ function appendEvent(service, evType, hint, details) {
     if (length(events) > MAX_EVENTS) events = slice(events, length(events) - MAX_EVENTS);
     state.events = events;
 
-    // Вот здесь и был баг: вызов отправки теперь отдельный
     sendTelegramNotification(service, evType, hint, cleanDetails);
     return true;
 }
@@ -603,7 +619,9 @@ function runL7ForService(name) {
     let failuresRaw = state.l7.failures[name];
     let failures = ((failuresRaw != null) ? failuresRaw : 0) + 1;
     state.l7.failures[name] = failures;
-    let threshold = state.l7.global.failures_threshold;
+
+    // threshold — per-service.
+    let threshold = cfg.failures_threshold;
     if (threshold < 1) threshold = 1;
     if (failures < threshold) return;
 
@@ -617,12 +635,16 @@ function runL7ForService(name) {
 }
 
 function runL7Cycle() {
-    if (!state.l7.global.enabled) return;
+    // Глобального enabled больше нет — работаем, если есть хоть один
+    // включённый per-service конфиг.
+    let hasAny = false;
+    for (let n in state.l7.services) {
+        let c = state.l7.services[n];
+        if (c && c.enabled && c.method) { hasAny = true; break; }
+    }
+    if (!hasAny) return;
 
     let now = time();
-    let interval = state.l7.global.interval;
-    if (interval < 30) interval = 60;
-
     let selected = getSelectedServices();
     let queue = [];
 
@@ -632,6 +654,11 @@ function runL7Cycle() {
         if (!cfg || !cfg.enabled || !cfg.method) continue;
         let svc = state.services[name];
         if (!svc || svc.prevL1 != 1) continue;
+
+        // Per-service interval (в секундах).
+        let interval = cfg.interval;
+        if (interval < 10) interval = 60;
+
         let lastRaw = state.l7.lastRun[name];
         let last = (lastRaw != null) ? lastRaw : 0;
         if (now - last < interval) continue;
@@ -707,7 +734,9 @@ function loadState() {
         let svc = state.services[name];
         if (svc.prevL7 == 'fail') {
             state.l7.status[name] = 'fail';
-            let threshold = state.l7.global.failures_threshold;
+            // threshold — per-service.
+            let cfg = state.l7.services[name];
+            let threshold = (cfg && cfg.failures_threshold) ? cfg.failures_threshold : 2;
             if (threshold < 1) threshold = 1;
             state.l7.failures[name] = threshold;
         } else if (svc.prevL7 == 'ok') {
@@ -795,7 +824,6 @@ function flush() {
 //   null → X  : первое обнаружение, без событий.
 //
 function handleTransition(name, svc, prevComposite, newComposite, prevL1, newL1) {
-    // 1→0 или 3→0: L1 упал
     if ((prevComposite == 1 || prevComposite == 3) && newComposite == 0) {
         let verdict = null;
         try { verdict = analyzeStopReason(name); }
@@ -812,7 +840,6 @@ function handleTransition(name, svc, prevComposite, newComposite, prevL1, newL1)
         return 0;
     }
 
-    // 0→1: L1 поднялся, L7='ok'
     if (prevComposite == 0 && newComposite == 1) {
         let hadUserAction = false;
         try { hadUserAction = clearUserAction(name); }
@@ -825,7 +852,6 @@ function handleTransition(name, svc, prevComposite, newComposite, prevL1, newL1)
         return hint;
     }
 
-    // 0→3: L1 поднялся, но L7='fail' сохранён
     if (prevComposite == 0 && newComposite == 3) {
         let hadUserAction = false;
         try { hadUserAction = clearUserAction(name); }
@@ -840,7 +866,6 @@ function handleTransition(name, svc, prevComposite, newComposite, prevL1, newL1)
         return hint;
     }
 
-    // 1↔3: обработано в runL7ForService. Остальные: не должны случаться.
     return 0;
 }
 
@@ -864,8 +889,6 @@ function poll_one(name, now) {
     // Если сервис был health-failed и упал — при следующем 0→1
     // composite будет 3 (health-failed), пока L7 не подтвердит восстановление.
 
-    // L7-статус: если L1 != running, L7 не применяется.
-    // (но prevL7 в svc сохраняется для восстановления при 0→1)
     let l7StatusRaw = state.l7.status[name];
     let l7Status = (l1Status == 1)
         ? (l7StatusRaw != null ? l7StatusRaw : 'ok')
@@ -880,12 +903,9 @@ function poll_one(name, now) {
 
     if (l1Status == 1 && pid > 0) svc.prevPid = pid;
     svc.prevL1 = l1Status;
-    // prevL7 в svc сохраняем: при l1Status==1 — актуальный L7,
-    // при l1Status!=1 — тот, что был (для восстановления composite при 0→1).
     if (l1Status == 1) {
         svc.prevL7 = (state.l7.status[name] != null ? state.l7.status[name] : 'ok');
     }
-    // при l1Status != 1 — svc.prevL7 НЕ трогаем (сохраняем старое значение).
 
     push(svc.points, [now, newComposite, pid, hint]);
     if (length(svc.points) > MAX_POINTS_IN_MEMORY) {
