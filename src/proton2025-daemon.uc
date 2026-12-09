@@ -340,8 +340,17 @@ function checkServiceL1(name) {
     // Покрывает ~все procd-сервисы (dnsmasq, dropbear, adguardhome, mwan3, wpad, ...).
     if (_ubusCacheValid) {
         let entry = _ubusServicesCache[name];
-        if (entry && entry.running) {
-            return { status: 1, pid: (entry.pid > 0 ? entry.pid : 0) };
+        if (entry) {
+            if (entry.running) {
+                return { status: 1, pid: (entry.pid > 0 ? entry.pid : 0) };
+            }
+            if (entry.exit_code !== null) {
+                // procd — авторитетный источник: инстанс завершён с exit_code N.
+                // Сервис не работает, даже если init running вернул бы 1
+                // (stale pidfile, ложный порт, переименованный процесс).
+                // Никаких дополнительных fork не нужно.
+                return { status: 0, pid: 0 };
+            }
         }
     }
 
@@ -351,8 +360,8 @@ function checkServiceL1(name) {
     if (fastPid > 0) return { status: 1, pid: fastPid };
 
     // Медленный путь: сервиса нет в ubus и pidof пуст — спрашиваем init-скрипт.
-    // Это «псевдо-сервисы» (cron, firewall, ...), остановленные procd-сервисы
-    // (exit_code был в кэше, но running=false), и сервисы без /etc/init.d.
+    // Это «псевдо-сервисы» (cron, firewall, ...), сервисы в стартап-окне
+    // (running=false, exit_code=null), и сервисы без /etc/init.d.
     let path = '/etc/init.d/' + name;
     let preferred = _initActionCache[name];
     if (preferred == 'running' || preferred == 'status') {
