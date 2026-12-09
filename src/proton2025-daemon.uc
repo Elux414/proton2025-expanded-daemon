@@ -960,6 +960,14 @@ function poll() {
 
 // --- Signals ---------------------------------------------------------------
 
+function onHangup() {
+    // SIGHUP: форсируем перечитывание UCI и user_actions на следующем poll.
+    // Демон НЕ завершается. flush() не нужен — данные не менялись.
+    _uciConfigMtime = 0;
+    _userActionsMtime = 0;
+    log_info('SIGHUP received: config reload scheduled');
+}
+
 function onSignal() {
     if (graceful_shutdown) return;
     graceful_shutdown = true;
@@ -976,7 +984,7 @@ function onSignal() {
 try {
     uloop.signal(15, onSignal);
     uloop.signal(2,  onSignal);
-    uloop.signal(1,  onSignal);
+    uloop.signal(1,  onHangup);
 
     loadState();
     poll();
