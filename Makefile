@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=proton2025-expanded-daemon
-PKG_VERSION:=1.2
+PKG_VERSION:=2.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=GPLv3
@@ -13,7 +13,7 @@ define Package/proton2025-expanded-daemon
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=Proton2025 expanded monitoring daemon
-  DEPENDS:=+ucode +ucode-mod-ubus +ucode-mod-uci +ucode-mod-uloop
+  DEPENDS:=+ucode +ucode-mod-uci +ucode-mod-uloop +ubus
 endef
 
 define Package/proton2025-expanded-daemon/description

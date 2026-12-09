@@ -110,24 +110,6 @@ function validServiceName(name) {
 function writeHeartbeat() { writefile(HEARTBEAT_PATH, '' + time() + '\n'); }
 function removeHeartbeat() { unlink(HEARTBEAT_PATH); }
 
-// --- UCI --------------------------------------------------------------------
-
-function getSelectedServices() {
-    let uci = cursor();
-    uci.load('proton2025');
-    let raw = uci.get('proton2025', 'settings', 'services_selected');
-    if (!raw) return [];
-    try {
-        let arr = json(raw);
-        if (type(arr) == 'array') {
-            let out = [];
-            for (let name in arr) if (validServiceName(name)) push(out, name);
-            return out;
-        }
-    } catch (e) {}
-    return [];
-}
-
 // --- user_actions -----------------------------------------------------------
 
 function readUserActionsFromDisk() {
@@ -159,11 +141,33 @@ function readUserActionsFromDisk() {
     _userActionsDirty = false;
 }
 
-// --- Telegram_notifications -------------------------------------------------
+// --- Telegram_notifications & UCI config -------------------------------------------------
 
-function reloadTelegramConfig() {
+let _uciSelectedServices = [];
+
+function reloadUciConfigIfChanged() {
+    let s = stat(UCI_CONFIG_PATH);
+    let mtime = s && s.mtime ? +s.mtime : 0;
+    if (mtime !== 0 && mtime === _uciConfigMtime) return;
+    _uciConfigMtime = mtime;
+
     let uci = cursor();
     uci.load('proton2025');
+
+    // services_selected
+    let sel = [];
+    let rawSel = uci.get('proton2025', 'settings', 'services_selected');
+    if (rawSel) {
+        try {
+            let arr = json(rawSel);
+            if (type(arr) == 'array') {
+                for (let name in arr) if (validServiceName(name)) push(sel, name);
+            }
+        } catch (e) {}
+    }
+    _uciSelectedServices = sel;
+
+    // telegram
     let tg = {
         enabled: (uci.get('proton2025', 'settings', 'telegram_enabled') ?? '0') == '1',
         token: uci.get('proton2025', 'settings', 'telegram_bot_token') ?? '',
@@ -180,24 +184,9 @@ function reloadTelegramConfig() {
         if (type(sv) == 'array') tg.services = sv;
     } catch(e) {}
     state.telegram = tg;
-}
 
-// --- L7 config --------------------------------------------------------------
-//
-// Per-service настройки. Глобальных L7-настроек больше нет.
-// Каждый сервис хранит собственные interval/timeout/failures_threshold/log_to_syslog.
-
-function reloadL7ConfigIfChanged() {
-    let s = stat(UCI_CONFIG_PATH);
-    let mtime = s && s.mtime ? +s.mtime : 0;
-    if (mtime === _uciConfigMtime) return;
-    _uciConfigMtime = mtime;
-
-    let uci = cursor();
-    uci.load('proton2025');
-
+    // L7 per-service
     state.l7.services = {};
-
     uci.foreach('proton2025', 'health_check', function(s) {
         let name = s['.name'];
         if (!validServiceName(name)) return;
@@ -239,8 +228,11 @@ function reloadL7ConfigIfChanged() {
     });
 
     let svcCount = length(keys(state.l7.services));
-    log_info('L7 config loaded: services=' + svcCount + ' (per-service)');
+    log_info('UCI config reloaded: selected=' + length(_uciSelectedServices) +
+             ', L7 services=' + svcCount);
 }
+
+function getSelectedServices() { return _uciSelectedServices; }
 
 // --- L1 ---------------------------------------------------------------------
 
@@ -473,13 +465,13 @@ function analyzeStopReason(name) {
 
 // --- Events ----------------------------------------------------------------
 
-function filterEventsByAge(events, maxAgeHours) {
-    if (!events || type(events) != 'array') return [];
-    if (maxAgeHours <= 0) return events;
+function filterByAge(arr, maxAgeHours) {
+    if (!arr || type(arr) != 'array') return [];
+    if (maxAgeHours <= 0) return arr;
     let now = time();
     let cutoff = now - (maxAgeHours * 3600);
     let out = [];
-    for (let e in events) {
+    for (let e in arr) {
         if (!e || type(e) != 'array' || length(e) < 1) continue;
         let t = +e[0];
         if (t != t) continue;
@@ -552,7 +544,7 @@ function appendEvent(service, evType, hint, details) {
         }
     }
     if (!replaced) push(events, newEvent);
-    events = filterEventsByAge(events, HISTORY_MAX_AGE_HOURS);
+    events = filterByAge(events, HISTORY_MAX_AGE_HOURS);
     if (length(events) > MAX_EVENTS) events = slice(events, length(events) - MAX_EVENTS);
     state.events = events;
 
@@ -634,7 +626,7 @@ function runL7ForService(name) {
     log_info('L7 → health-failed: ' + name + ' ' + details);
 }
 
-function runL7Cycle() {
+function runL7Cycle(selected) {
     // Глобального enabled больше нет — работаем, если есть хоть один
     // включённый per-service конфиг.
     let hasAny = false;
@@ -645,7 +637,6 @@ function runL7Cycle() {
     if (!hasAny) return;
 
     let now = time();
-    let selected = getSelectedServices();
     let queue = [];
 
     for (let name in selected) {
@@ -698,14 +689,11 @@ function loadState() {
             if (!data || type(data) != 'object') continue;
             if (!data.points || type(data.points) != 'array') continue;
 
-            let prevPid = 0;
             let prevL1 = null;
             let prevL7 = null;
             if (length(data.points) > 0) {
                 let last = data.points[length(data.points) - 1];
                 if (type(last) == 'array' && length(last) >= 3) {
-                    let p = +last[2];
-                    if (p == p && p > 0) prevPid = int(p);
                     let st = +last[1];
                     if (st == st) {
                         let composite = int(st);
@@ -717,13 +705,13 @@ function loadState() {
                 }
             }
 
-            state.services[name] = { points: data.points, prevPid: prevPid, prevL1: prevL1, prevL7: prevL7 };
+            state.services[name] = { points: data.points, prevL1: prevL1, prevL7: prevL7 };
         }
     }
 
     readUserActionsFromDisk();
-    reloadL7ConfigIfChanged();
-    reloadTelegramConfig();
+    _uciConfigMtime = 0;        // форсируем первое чтение
+    reloadUciConfigIfChanged();
 
     let eventsData = readJsonFile(EVENTS_PATH);
     if (eventsData && eventsData.events && type(eventsData.events) == 'array') {
@@ -753,25 +741,10 @@ function loadState() {
 
 // --- flush ------------------------------------------------------------------
 
-function filterPointsByAge(points, maxAgeHours) {
-    if (!points || type(points) != 'array') return [];
-    if (maxAgeHours <= 0) return points;
-    let now = time();
-    let cutoff = now - (maxAgeHours * 3600);
-    let out = [];
-    for (let p in points) {
-        if (!p || type(p) != 'array' || length(p) < 1) continue;
-        let t = +p[0];
-        if (t != t) continue;
-        if (t >= cutoff) push(out, p);
-    }
-    return out;
-}
-
 function flushEvents() {
     let payload = {
         max_age_hours: HISTORY_MAX_AGE_HOURS,
-        events: filterEventsByAge(state.events, HISTORY_MAX_AGE_HOURS)
+        events: filterByAge(state.events, HISTORY_MAX_AGE_HOURS)
     };
     if (length(payload.events) > MAX_EVENTS) {
         payload.events = slice(payload.events, length(payload.events) - MAX_EVENTS);
@@ -784,7 +757,7 @@ function flush() {
     for (let name in state.services) {
         let svc = state.services[name];
         if (!svc || !svc.points) continue;
-        let filtered = filterPointsByAge(svc.points, HISTORY_MAX_AGE_HOURS);
+        let filtered = filterByAge(svc.points, HISTORY_MAX_AGE_HOURS);
         if (length(filtered) > MAX_POINTS_IN_MEMORY) filtered = slice(filtered, length(filtered) - MAX_POINTS_IN_MEMORY);
         svc.points = filtered;
         let payload = {
@@ -823,7 +796,7 @@ function flush() {
 //   2→...     : без изменений.
 //   null → X  : первое обнаружение, без событий.
 //
-function handleTransition(name, svc, prevComposite, newComposite, prevL1, newL1) {
+function handleTransition(name, svc, prevComposite, newComposite) {
     if ((prevComposite == 1 || prevComposite == 3) && newComposite == 0) {
         let verdict = null;
         try { verdict = analyzeStopReason(name); }
@@ -840,29 +813,20 @@ function handleTransition(name, svc, prevComposite, newComposite, prevL1, newL1)
         return 0;
     }
 
-    if (prevComposite == 0 && newComposite == 1) {
+    if (prevComposite == 0 && (newComposite == 1 || newComposite == 3)) {
+        let carried = (newComposite == 3);
         let hadUserAction = false;
         try { hadUserAction = clearUserAction(name); }
         catch (e) { log_err('clearUserAction(' + name + ') failed: ' + (e?.message ?? '' + e)); }
         let hint = 1;
-        let details = hadUserAction ? 'service started after user stop' : 'service returned to running';
+        let base = hadUserAction
+            ? 'service started after user stop'
+            : 'service returned to running';
+        let details = carried ? base + ' (health-failed carried over)' : base;
         try { appendEvent(name, 'restart', hint, details); }
         catch (e) { log_err('appendEvent(' + name + ',restart) failed: ' + (e?.message ?? '' + e)); }
-        log_info('transition ' + name + ': stopped→running, restart');
-        return hint;
-    }
-
-    if (prevComposite == 0 && newComposite == 3) {
-        let hadUserAction = false;
-        try { hadUserAction = clearUserAction(name); }
-        catch (e) { log_err('clearUserAction(' + name + ') failed: ' + (e?.message ?? '' + e)); }
-        let hint = 1;
-        let details = hadUserAction
-            ? 'service started after user stop (health-failed carried over)'
-            : 'service returned to running (health-failed carried over)';
-        try { appendEvent(name, 'restart', hint, details); }
-        catch (e) { log_err('appendEvent(' + name + ',restart) failed: ' + (e?.message ?? '' + e)); }
-        log_info('transition ' + name + ': stopped→running (health-failed carried over)');
+        let logTail = carried ? ' (health-failed carried over)' : ', restart';
+        log_info('transition ' + name + ': stopped→running' + logTail);
         return hint;
     }
 
@@ -873,7 +837,7 @@ function handleTransition(name, svc, prevComposite, newComposite, prevL1, newL1)
 
 function poll_one(name, now) {
     if (!state.services[name]) {
-        state.services[name] = { points: [], prevPid: 0, prevL1: null, prevL7: null };
+        state.services[name] = { points: [], prevL1: null, prevL7: null };
     }
     let svc = state.services[name];
 
@@ -898,10 +862,9 @@ function poll_one(name, now) {
 
     let hint = 0;
     if (prevComposite != null && prevComposite != newComposite) {
-        hint = handleTransition(name, svc, prevComposite, newComposite, prevL1, l1Status);
+        hint = handleTransition(name, svc, prevComposite, newComposite);
     }
 
-    if (l1Status == 1 && pid > 0) svc.prevPid = pid;
     svc.prevL1 = l1Status;
     if (l1Status == 1) {
         svc.prevL7 = (state.l7.status[name] != null ? state.l7.status[name] : 'ok');
@@ -915,8 +878,7 @@ function poll_one(name, now) {
 
 function poll() {
     readUserActionsFromDisk();
-    reloadL7ConfigIfChanged();
-    reloadTelegramConfig();
+    reloadUciConfigIfChanged();
 
     let selected = getSelectedServices();
     let now = time();
@@ -927,7 +889,7 @@ function poll() {
         catch (e) { log_err('poll(' + name + ') failed: ' + (e?.message ?? '' + e)); }
     }
 
-    try { runL7Cycle(); }
+    try { runL7Cycle(selected); }
     catch (e) { log_err('L7 cycle failed: ' + (e?.message ?? '' + e)); }
 
     writeHeartbeat();
