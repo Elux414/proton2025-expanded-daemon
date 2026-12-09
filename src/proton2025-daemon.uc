@@ -234,6 +234,63 @@ function reloadUciConfigIfChanged() {
 
 function getSelectedServices() { return _uciSelectedServices; }
 
+// --- ubus service list cache -------------------------------------------------
+//
+// Один `ubus call service list` на весь poll. Разбираем в map
+// name -> { running, pid, exit_code }.
+// - running: true  → есть хотя бы один running-инстанс
+// - pid: последний непустой pid среди running-инстансов
+// - exit_code: последний exit_code среди non-running инстансов
+// Сервис с пустым {} (cron, firewall, ucitrack, ...) в map НЕ попадает —
+// для него checkServiceL1 уйдёт в init/pidof fallback.
+// wireguard сюда не приходит (netifd-интерфейс, не procd-сервис).
+
+let _ubusServicesCache = {};   // name -> { running, pid, exit_code }
+let _ubusCacheValid = false;
+
+function refreshUbusServicesCache() {
+    _ubusServicesCache = {};
+    _ubusCacheValid = false;
+
+    let h = popen('/bin/ubus call service list 2>/dev/null', 'r');
+    if (!h) return;
+    let output = h.read('all') ?? '';
+    h.close();
+    if (!output) return;
+
+    let data = null;
+    try { data = json(output); } catch (e) { return; }
+    if (!data || type(data) != 'object') return;
+
+    for (let name in data) {
+        if (!validServiceName(name)) continue;
+        let svc = data[name];
+        if (!svc || type(svc) != 'object') continue;
+        let instances = svc.instances;
+        if (!instances || type(instances) != 'object') continue;
+
+        let entry = { running: false, pid: 0, exit_code: null };
+        let hasInstance = false;
+        for (let iname in instances) {
+            let inst = instances[iname];
+            if (!inst || type(inst) != 'object') continue;
+            hasInstance = true;
+            if (inst.running === true) {
+                entry.running = true;
+                if (inst.pid != null) {
+                    let p = +inst.pid;
+                    if (p == p && p > 0) entry.pid = int(p);
+                }
+            } else if (inst.exit_code != null) {
+                let code = +inst.exit_code;
+                if (code == code) entry.exit_code = int(code);
+            }
+        }
+        if (hasInstance) _ubusServicesCache[name] = entry;
+    }
+    _ubusCacheValid = true;
+}
+
 // --- L1 ---------------------------------------------------------------------
 
 function runInitAction(path, action) {
@@ -277,11 +334,34 @@ function checkServiceL1(name) {
         return { status: 2, pid: 0 };
     }
 
+    // Быстрый путь №1: ubus-кэш текущего poll.
+    // Один ubus call service list уже отработал в начале poll() — если сервис
+    // там помечен running, ни init-скрипт, ни pidof не нужны.
+    // Покрывает ~все procd-сервисы (dnsmasq, dropbear, adguardhome, mwan3, wpad, ...).
+    if (_ubusCacheValid) {
+        let entry = _ubusServicesCache[name];
+        if (entry && entry.running) {
+            return { status: 1, pid: (entry.pid > 0 ? entry.pid : 0) };
+        }
+    }
+
+    // Быстрый путь №2: pidof. Срабатывает, если сервис не попал в ubus
+    // (нестандартный запуск, сторонний бинарь) — как и раньше в fallback.
+    let fastPid = getPidForService(name);
+    if (fastPid > 0) return { status: 1, pid: fastPid };
+
+    // Медленный путь: сервиса нет в ubus и pidof пуст — спрашиваем init-скрипт.
+    // Это «псевдо-сервисы» (cron, firewall, ...), остановленные procd-сервисы
+    // (exit_code был в кэше, но running=false), и сервисы без /etc/init.d.
     let path = '/etc/init.d/' + name;
     let preferred = _initActionCache[name];
     if (preferred == 'running' || preferred == 'status') {
         let r = runInitAction(path, preferred);
-        if (r == 1) return { status: 1, pid: getPidForService(name) };
+        if (r == 1) {
+            // init говорит running, но pidof пуст — процесс мог переименоваться
+            // (PROCESS_NAME_MAP) или pidof не сработал. Считаем живым.
+            return { status: 1, pid: getPidForService(name) };
+        }
         delete _initActionCache[name];
     }
     for (let action in ['running', 'status']) {
@@ -291,8 +371,6 @@ function checkServiceL1(name) {
             return { status: 1, pid: getPidForService(name) };
         }
     }
-    let pid = getPidForService(name);
-    if (pid > 0) return { status: 1, pid: pid };
     return { status: 0, pid: 0 };
 }
 
@@ -364,40 +442,15 @@ function sanitizeDetails(s) {
 }
 
 function analyzeFromUbus(name) {
-    let h = popen('ubus call service list \'{"name":"' + name + '"}\'', 'r');
-    if (!h) return null;
-    let output = h.read('all') ?? '';
-    h.close();
-    if (!output) return null;
-    let data = null;
-    try { data = json(output); } catch (e) { return null; }
-    if (!data || type(data) != 'object') return null;
-    let svc = data[name];
-    if (!svc || !svc.instances || type(svc.instances) != 'object') return null;
-    let bestExitCode = null;
-    let bestPid = null;
-    let sawRunning = false;
-    for (let iname in svc.instances) {
-        let inst = svc.instances[iname];
-        if (!inst || type(inst) != 'object') continue;
-        if (inst.running === true) {
-            sawRunning = true;
-            if (inst.pid != null) {
-                let p = +inst.pid;
-                if (p == p && p > 0) bestPid = p;
-            }
-            continue;
-        }
-        if (inst.exit_code != null) {
-            let code = +inst.exit_code;
-            if (code != code) continue;
-            bestExitCode = code;
-        }
+    if (!_ubusCacheValid) return null;
+    let entry = _ubusServicesCache[name];
+    if (!entry) return null;
+    if (entry.running) {
+        return { type: 'running', hint: 0, pid: (entry.pid > 0 ? entry.pid : null), details: 'service is running' };
     }
-    if (sawRunning) return { type: 'running', hint: 0, pid: bestPid, details: 'service is running' };
-    if (bestExitCode == null) return null;
-    if (bestExitCode === 0) return { type: 'clean-exit', hint: 2, pid: null, details: 'clean-exit: exited with code 0' };
-    return { type: 'crash', hint: 3, pid: null, details: 'crashed: exited with code ' + bestExitCode };
+    if (entry.exit_code == null) return null;
+    if (entry.exit_code === 0) return { type: 'clean-exit', hint: 2, pid: null, details: 'clean-exit: exited with code 0' };
+    return { type: 'crash', hint: 3, pid: null, details: 'crashed: exited with code ' + entry.exit_code };
 }
 
 function classifyMatched(matched, name) {
@@ -879,6 +932,7 @@ function poll_one(name, now) {
 function poll() {
     readUserActionsFromDisk();
     reloadUciConfigIfChanged();
+    refreshUbusServicesCache();
 
     let selected = getSelectedServices();
     let now = time();
